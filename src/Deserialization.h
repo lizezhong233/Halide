@@ -1,6 +1,12 @@
 #ifndef HALIDE_DESERIALIZATION_H
 #define HALIDE_DESERIALIZATION_H
 
+/** \file
+ * Deserialized external scalar parameters retain their recorded range, estimate,
+ * and default value. Their JIT values must be bound before execution. An entry
+ * in user_params replaces the entire corresponding parameter, including its metadata.
+ */
+
 #include "Pipeline.h"
 #include <istream>
 #include <string>

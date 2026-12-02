@@ -72,6 +72,10 @@ private:
     // used for preventing the same buffer being deserialized multiple times
     std::map<std::string, Buffer<>> buffers_in_pipeline;
 
+    // In a parameters-only read, materialize embedded buffers only if an estimate uses them.
+    const flatbuffers::Vector<flatbuffers::Offset<Serialize::Buffer>> *parameter_buffers = nullptr;
+    Buffer<> lookup_buffer(const std::string &name);
+
     // External parameters that are not deserialized but will be used in the pipeline
     std::map<std::string, Parameter> user_params;
 
@@ -152,7 +156,7 @@ private:
 
     Parameter deserialize_parameter(const Serialize::Parameter *parameter);
 
-    Parameter deserialize_external_parameter(const Serialize::ExternalParameter *external_parameter);
+    void deserialize_external_parameters(const Serialize::Pipeline *pipeline);
 
     ExternFuncArgument deserialize_extern_func_argument(const Serialize::ExternFuncArgument *extern_func_argument);
 
@@ -856,11 +860,7 @@ Expr Deserializer::deserialize_expr(Serialize::Expr type_code, const void *expr)
         const auto name = deserialize_string(load_expr->name());
         const auto predicate = deserialize_expr(load_expr->predicate_type(), load_expr->predicate());
         const auto index = deserialize_expr(load_expr->index_type(), load_expr->index());
-        Buffer<> image;
-        const auto image_name = deserialize_string(load_expr->image_name());
-        if (auto it = buffers_in_pipeline.find(image_name); it != buffers_in_pipeline.end()) {
-            image = it->second;
-        }
+        const auto image = lookup_buffer(deserialize_string(load_expr->image_name()));
         const auto param_name = deserialize_string(load_expr->param_name());
         Parameter param;
         if (auto it = user_params.find(param_name); it != user_params.end()) {
@@ -909,11 +909,7 @@ Expr Deserializer::deserialize_expr(Serialize::Expr type_code, const void *expr)
             func_ptr.idx = called_func_ptr.idx;
         }
         const auto call_type = deserialize_call_type(call_expr->call_type());
-        const auto image_name = deserialize_string(call_expr->image_name());
-        Buffer<> image;
-        if (auto it = buffers_in_pipeline.find(image_name); it != buffers_in_pipeline.end()) {
-            image = it->second;
-        }
+        const auto image = lookup_buffer(deserialize_string(call_expr->image_name()));
         const auto param_name = deserialize_string(call_expr->param_name());
         Parameter param;
         if (auto it = user_params.find(param_name); it != user_params.end()) {
@@ -943,11 +939,7 @@ Expr Deserializer::deserialize_expr(Serialize::Expr type_code, const void *expr)
         } else if (!param_name.empty()) {
             user_error << "unknown parameter used in pipeline '" << param_name << "'\n";
         }
-        auto image_name = deserialize_string(variable_expr->image_name());
-        Buffer<> image;
-        if (auto it = buffers_in_pipeline.find(image_name); it != buffers_in_pipeline.end()) {
-            image = it->second;
-        }
+        const auto image = lookup_buffer(deserialize_string(variable_expr->image_name()));
         const auto reduction_domain = deserialize_reduction_domain(variable_expr->reduction_domain());
         return Variable::make(type, name, image, param, reduction_domain);
     }
@@ -1338,13 +1330,30 @@ Parameter Deserializer::deserialize_parameter(const Serialize::Parameter *parame
     }
 }
 
-Parameter Deserializer::deserialize_external_parameter(const Serialize::ExternalParameter *external_parameter) {
-    user_assert(external_parameter != nullptr);
-    const bool is_buffer = external_parameter->is_buffer();
-    const auto type = deserialize_type(external_parameter->type());
-    const int dimensions = external_parameter->dimensions();
-    const std::string name = deserialize_string(external_parameter->name());
-    return Parameter(type, is_buffer, dimensions, name);
+void Deserializer::deserialize_external_parameters(const Serialize::Pipeline *pipeline) {
+    const auto *parameters = pipeline->external_parameters();
+    user_assert(parameters != nullptr) << "deserializing a null vector\n";
+    // An estimate can reference another external parameter, including a later entry.
+    for (const auto *p : *parameters) {
+        user_assert(p != nullptr);
+        const auto name = deserialize_string(p->name());
+        external_params[name] = Parameter(deserialize_type(p->type()), p->is_buffer(), p->dimensions(), name);
+    }
+    // Older files omit all four fields. Each may also be omitted independently.
+    const auto optional_expr = [&](Serialize::Expr type, const void *expr) {
+        return type == Serialize::Expr::NONE ? Expr() : deserialize_expr(type, expr);
+    };
+    for (const auto *p : *parameters) {
+        const auto name = deserialize_string(p->name());
+        if (p->is_buffer() || user_params.count(name)) {
+            continue;
+        }
+        Parameter &param = external_params.at(name);
+        param.set_default_value(optional_expr(p->scalar_default_type(), p->scalar_default()));
+        param.set_min_value(optional_expr(p->scalar_min_type(), p->scalar_min()));
+        param.set_max_value(optional_expr(p->scalar_max_type(), p->scalar_max()));
+        param.set_estimate(optional_expr(p->scalar_estimate_type(), p->scalar_estimate()));
+    }
 }
 
 ExternFuncArgument Deserializer::deserialize_extern_func_argument(const Serialize::ExternFuncArgument *extern_func_argument) {
@@ -1383,6 +1392,20 @@ ExternFuncArgument Deserializer::deserialize_extern_func_argument(const Serializ
         }
         return ExternFuncArgument(image_param);
     }
+}
+
+Buffer<> Deserializer::lookup_buffer(const std::string &name) {
+    if (auto it = buffers_in_pipeline.find(name); it != buffers_in_pipeline.end()) {
+        return it->second;
+    }
+    if (parameter_buffers && !name.empty()) {
+        for (const auto *buffer : *parameter_buffers) {
+            if (buffer->defined() && deserialize_string(buffer->name()) == name) {
+                return buffers_in_pipeline[name] = deserialize_buffer(buffer);
+            }
+        }
+    }
+    return {};
 }
 
 Buffer<> Deserializer::deserialize_buffer(const Serialize::Buffer *buffer) {
@@ -1560,12 +1583,7 @@ Pipeline Deserializer::deserialize(const std::vector<uint8_t> &data) {
         parameters_in_pipeline[param.name()] = param;
     }
 
-    const std::vector<Parameter> parameters_external =
-        deserialize_vector<Serialize::ExternalParameter, Parameter>(pipeline_obj->external_parameters(),
-                                                                    &Deserializer::deserialize_external_parameter);
-    for (const auto &param : parameters_external) {
-        external_params[param.name()] = param;
-    }
+    deserialize_external_parameters(pipeline_obj);
 
     std::vector<Func> funcs;
     user_assert(pipeline_obj->funcs()->size() == functions.size()) << "malformed pipeline: serialized function count does not match the number of function names\n";
@@ -1630,7 +1648,6 @@ std::map<std::string, Parameter> Deserializer::deserialize_parameters(std::istre
 }
 
 std::map<std::string, Parameter> Deserializer::deserialize_parameters(const std::vector<uint8_t> &data) {
-    std::map<std::string, Parameter> external_parameters_by_name;
     // See the matching verifier in deserialize() above for why max_depth is raised.
     flatbuffers::Verifier::Options verifier_options;
     verifier_options.max_depth = 1000;
@@ -1640,17 +1657,12 @@ std::map<std::string, Parameter> Deserializer::deserialize_parameters(const std:
     const auto *pipeline_obj = Serialize::GetPipeline(data.data());
     if (pipeline_obj == nullptr) {
         user_warning << "deserialized pipeline is empty\n";
-        return external_parameters_by_name;
+        return {};
     }
 
-    const std::vector<Parameter> external_parameters =
-        deserialize_vector<Serialize::ExternalParameter, Parameter>(pipeline_obj->external_parameters(),
-                                                                    &Deserializer::deserialize_external_parameter);
-
-    for (const auto &param : external_parameters) {
-        external_parameters_by_name[param.name()] = param;
-    }
-    return external_parameters_by_name;
+    parameter_buffers = pipeline_obj->buffers();
+    deserialize_external_parameters(pipeline_obj);
+    return std::move(external_params);
 }
 
 }  // namespace Internal

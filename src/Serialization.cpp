@@ -1441,7 +1441,19 @@ Offset<Serialize::ExternalParameter> Serializer::serialize_external_parameter(Fl
     const int dimensions = parameter.dimensions();
     const auto name_serialized = serialize_string(builder, parameter.name());
     const bool is_buffer = parameter.is_buffer();
-    return Serialize::CreateExternalParameter(builder, is_buffer, type_serialized, dimensions, name_serialized);
+    if (is_buffer) {
+        return Serialize::CreateExternalParameter(builder, is_buffer, type_serialized, dimensions, name_serialized);
+    }
+    const auto optional_expr = [&](const Expr &expr) {
+        return expr.defined() ? serialize_expr(builder, expr) : std::make_pair(Serialize::Expr::NONE, Offset<void>{});
+    };
+    const auto def = optional_expr(parameter.default_value());
+    const auto min = optional_expr(parameter.min_value());
+    const auto max = optional_expr(parameter.max_value());
+    const auto estimate = optional_expr(parameter.estimate());
+    return Serialize::CreateExternalParameter(builder, is_buffer, type_serialized, dimensions, name_serialized,
+                                              def.first, def.second,
+                                              min.first, min.second, max.first, max.second, estimate.first, estimate.second);
 }
 
 Offset<Serialize::ExternFuncArgument> Serializer::serialize_extern_func_argument(FlatBufferBuilder &builder, const ExternFuncArgument &extern_func_argument) {
@@ -1571,12 +1583,19 @@ void Serializer::serialize(const Pipeline &pipeline, std::vector<uint8_t> &resul
         }
     }
 
-    // Serialize only the metadata describing external parameters (to allow the to be created with defaults upon deserialization)
+    // Serializing an estimate can discover another external parameter. Drain the
+    // pending map, keeping each parameter's original handle for the caller.
+    std::map<std::string, Parameter> serialized_parameters;
     std::vector<Offset<Serialize::ExternalParameter>> external_parameters_serialized;
     external_parameters_serialized.reserve(external_parameters.size());
-    for (const auto &param : external_parameters) {
-        external_parameters_serialized.push_back(serialize_external_parameter(builder, param.second));
+    while (!external_parameters.empty()) {
+        const auto it = external_parameters.begin();
+        if (serialized_parameters.insert(*it).second) {
+            external_parameters_serialized.push_back(serialize_external_parameter(builder, it->second));
+        }
+        external_parameters.erase(it);
     }
+    external_parameters.swap(serialized_parameters);
 
     std::vector<Offset<Serialize::Buffer>> buffers_serialized;
     buffers_serialized.reserve(buffers_in_pipeline.size());

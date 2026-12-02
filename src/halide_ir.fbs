@@ -690,6 +690,10 @@ table ExternalParameter {
     type: Type;
     dimensions: int32;
     name: string;
+    scalar_default: Expr;
+    scalar_min: Expr;
+    scalar_max: Expr;
+    scalar_estimate: Expr;
 }
 
 enum ExternFuncArgumentType: ubyte {

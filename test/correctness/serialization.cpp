@@ -10,6 +10,13 @@ using namespace Halide;
 
 namespace {
 
+bool same_scalar_metadata(const Parameter &a, const Parameter &b) {
+    return Internal::equal(a.min_value(), b.min_value()) &&
+           Internal::equal(a.max_value(), b.max_value()) &&
+           Internal::equal(a.estimate(), b.estimate()) &&
+           Internal::equal(a.default_value(), b.default_value());
+}
+
 // A pipeline whose Expr tree nests deeper than flatbuffers::Verifier's
 // default max_depth (64), to make sure legitimate pipelines aren't rejected
 // by the verifier that guards deserialize().
@@ -27,6 +34,59 @@ Pipeline make_deeply_nested_pipeline(Var x, Var y) {
 
 int main() {
     Var x("x"), y("y");
+
+    {
+        Param<int> all("all"), none("none"), min_only("min_only"), max_only("max_only"), estimate_only("estimate_only");
+        all.parameter().set_default_value(0);
+        all.set_range(0, 100);
+        all.set_estimate(4);
+        all.set(12);
+        min_only.set_min_value(0);
+        max_only.set_max_value(100);
+        estimate_only.set_estimate(4);
+
+        for (const auto &p : {all, none, min_only, max_only, estimate_only}) {
+            Func f;
+            f() = p;
+            std::vector<uint8_t> data;
+            serialize_pipeline(Pipeline(f), data);
+            const auto params = deserialize_parameters(data);
+            const auto pipeline = deserialize_pipeline(data, {});
+            const auto *var = pipeline.outputs()[0].value().as<Internal::Variable>();
+            if (!var || !same_scalar_metadata(p.parameter(), var->param) ||
+                !same_scalar_metadata(p.parameter(), params.at(p.name())) ||
+                var->param.has_scalar_value() || params.at(p.name()).has_scalar_value()) {
+                printf("Scalar metadata was not preserved for %s\n", p.name().c_str());
+                return 1;
+            }
+        }
+
+        // An estimate can be the only reference to another parameter or buffer.
+        Buffer<int> bias(1, "bias");
+        bias(0) = 5;
+        Param<int> dependent("dependent");
+        dependent.parameter().set_estimate(all + bias(Expr(0)));
+        Func f;
+        f() = dependent;
+        std::vector<uint8_t> data;
+        serialize_pipeline(Pipeline(f), data);
+        auto params = deserialize_parameters(data);
+        params.at(all.name()).set_scalar<int>(6);
+        if (evaluate<int>(params.at(dependent.name()).estimate()) != 11) {
+            printf("Expected the estimate to use the deserialized inputs\n");
+            return 1;
+        }
+
+        Param<int> replacement(all.name(), 14);
+        replacement.set_estimate(9);
+        const auto rebound = deserialize_pipeline(data, {{all.name(), replacement.parameter()}});
+        const auto *var = rebound.outputs()[0].value().as<Internal::Variable>();
+        if (!var || evaluate<int>(var->param.estimate()) != 19 ||
+            !is_const(replacement.parameter().estimate(), 9) || replacement.min_value().defined()) {
+            printf("Expected the caller's parameter in the estimate\n");
+            return 1;
+        }
+    }
 
     // A pipeline nested well past the verifier's default table-depth limit
     // round-trips through serialize/deserialize without error.
